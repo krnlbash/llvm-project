@@ -1,0 +1,73 @@
+name: check fix 256450
+on:
+  push:
+    branches: [ci-build-256450]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'krnlbash/llvm-project'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools and disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build lld clang gcc ccache
+          df -h /; free -g; nproc
+      - uses: actions/cache/restore@v4
+        with: { path: ~/.cache/ccache, key: ccache-x, restore-keys: ccache- }
+      - name: Configure
+        run: |
+          cmake -S llvm -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON \
+            -DLLVM_ENABLE_PROJECTS=clang -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_USE_LINKER=lld \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLLVM_PARALLEL_LINK_JOBS=2 -DLLVM_CCACHE_BUILD=ON \
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF
+      - name: Every target exists
+        run: ninja -C build -n clang-test-depends check-clang-codegen | tail -1
+        shell: bash
+      - name: Build patched clang and test tools
+        id: build
+        run: ccache -M 4G && ninja -C build clang-test-depends && ccache -s
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() }}
+        with: { path: ~/.cache/ccache, key: "ccache-${{ github.run_id }}" }
+      - name: Regression test with the fix (must pass)
+        run: |
+          build/bin/clang -cc1 -triple x86_64-unknown-linux-gnu -O2 -emit-llvm -o fixed.ll clang/test/CodeGen/attr-counted-by-issue256450.c
+          sed -n '/^define/,/^}/p' fixed.ll
+          build/bin/FileCheck clang/test/CodeGen/attr-counted-by-issue256450.c < fixed.ll
+          python3 build/bin/llvm-lit -v clang/test/CodeGen/attr-counted-by-issue256450.c 2>&1 | tail -5
+        shell: bash
+      - name: Repro from the issue
+        run: |
+          cat > r.c <<'C'
+          #include <stdio.h>
+          #include <stdlib.h>
+          struct fam { unsigned n; int arr[] __attribute__((counted_by(n))); };
+          struct pm { unsigned n; int *arr __attribute__((counted_by(n))); };
+          __attribute__((noinline)) static size_t f(struct fam *s, unsigned long i) { return __builtin_dynamic_object_size(&s->arr[i], 1); }
+          __attribute__((noinline)) static size_t g(struct pm *s, unsigned long i) { return __builtin_dynamic_object_size(&s->arr[i], 1); }
+          int main(void) {
+            struct fam *s = malloc(sizeof *s + 80); s->n = 10; struct pm p = {10, malloc(80)};
+            unsigned long i[] = {0, 2, 9, 10, 11, 12, 19}; int bad = 0;
+            for (int k = 0; k < 7; k++) { size_t w = i[k] < 10 ? (10 - i[k]) * 4 : 0, a = f(s, i[k]), b = g(&p, i[k]);
+              printf("index %2lu: flexible %zu pointer %zu want %zu\n", i[k], a, b, w); bad |= a != w || b != w; }
+            return bad; }
+          C
+          for O in 0 1 2 3; do echo "-O$O"; build/bin/clang -O$O r.c -o r && ./r; done
+      - name: All Clang CodeGen tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ninja -C build check-clang-codegen
+      - name: Same regression test without the fix (must fail)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          curl -sSf https://raw.githubusercontent.com/llvm/llvm-project/903a25f600935b6ae14fc3c521710f19ca613745/clang/lib/CodeGen/CGBuiltin.cpp -o clang/lib/CodeGen/CGBuiltin.cpp
+          ninja -C build clang
+          build/bin/clang -cc1 -triple x86_64-unknown-linux-gnu -O2 -emit-llvm -o unfixed.ll clang/test/CodeGen/attr-counted-by-issue256450.c
+          sed -n '/^define/,/^}/p' unfixed.ll
+          set +e; build/bin/FileCheck clang/test/CodeGen/attr-counted-by-issue256450.c < unfixed.ll > fc.txt 2>&1; rc=$?; cat fc.txt
+          if [ $rc -eq 1 ] && grep -q 'CHECK.*expected string not found\|is not on the line after' fc.txt; then echo "OK: catches the bug"; bad=0; else echo "does not catch the bug"; bad=1; fi
+          build/bin/clang -O2 r.c -o r0 && ./r0; echo "unfixed repro exit $? (1 = bug present)"; exit $bad
+        shell: bash
